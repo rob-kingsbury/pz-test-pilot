@@ -1,0 +1,5 @@
+name=PZ Test Pilot
+id=PZTestPilot
+description=Automated testing harness for Project Zomboid mods
+modversion=0.1.0
+versionMin=42.0.0

@@ -1,0 +1,14 @@
+{
+  "pz_install": "C:/Program Files (x86)/Steam/steamapps/common/ProjectZomboid",
+  "pz_user": "C:/Users/<you>/Zomboid",
+  "pz_exe": "ProjectZomboid64.exe",
+  "launch_args": ["-debug"],
+
+  "testpilot_dir": "C:/Users/<you>/Zomboid/Lua/TestPilot",
+  "poll_interval_ms": 200,
+  "command_timeout_s": 30,
+
+  "mods": {
+    "ExampleMod": "C:/path/to/your/mod"
+  }
+}
