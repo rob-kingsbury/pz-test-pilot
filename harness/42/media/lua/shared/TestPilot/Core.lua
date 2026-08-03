@@ -9,10 +9,15 @@ local Registry = require("TestPilot/Registry")
 
 local Core = {}
 
--- IPC paths (relative to ~/Zomboid/Lua/)
-local COMMAND_PATH = "TestPilot/command.json"
-local RESULT_PATH  = "TestPilot/result.json"
-local STATUS_PATH  = "TestPilot/status.json"
+-- IPC paths (relative to ~/Zomboid/Lua/).
+-- These are .txt, not .json: on B42.20 getFileWriter refuses to open .json (and
+-- .tmp) while .txt continues to work, which is what broke the harness. The
+-- contents are still JSON; only the extension changed. Sentinels are
+-- "<name>_ready.txt" rather than "<name>.txt.ready" so that every file the Lua
+-- side writes ends in .txt.
+local COMMAND_PATH = "TestPilot/command.txt"
+local RESULT_PATH  = "TestPilot/result.txt"
+local STATUS_PATH  = "TestPilot/status.txt"
 
 -- Poll configuration
 local POLL_INTERVAL   = 5     -- Check every N ticks (~6 polls/sec at 30 TPS)
@@ -21,6 +26,12 @@ local tickCounter     = 0
 local statusCounter   = 0
 local active          = false
 local VERSION         = "0.1.0"
+
+-- Truncating a consumed command file can fail (see the B42.20 note in FileIO),
+-- which would otherwise make the poll loop re-dispatch the same command every
+-- interval forever. Tracking the last id makes consumption idempotent whether
+-- or not the file was actually cleared.
+local lastCommandId   = nil
 
 -- Pending wait state (for wait_ticks, wait_seconds, wait_condition)
 local pendingWait = nil
@@ -32,11 +43,19 @@ function Core.start()
     Log.info("PZ Test Pilot v" .. VERSION .. " starting")
     Log.info("loadstring available: " .. tostring(Registry.hasLoadstring()))
 
+    -- B42.20 broke getFileWriter for the IPC files; record exactly which
+    -- extensions/modes this build allows so a future regression shows up here
+    -- rather than as silent IPC failure.
+    local _, probeLines = FileIO.probe()
+    for _, line in ipairs(probeLines) do
+        Log.info("probe " .. line)
+    end
+
     -- Clean stale IPC files from prior session
     FileIO.deleteFile(COMMAND_PATH)
-    FileIO.deleteFile(COMMAND_PATH .. ".ready")
+    FileIO.deleteFile(FileIO.readyPathFor(COMMAND_PATH))
     FileIO.deleteFile(RESULT_PATH)
-    FileIO.deleteFile(RESULT_PATH .. ".ready")
+    FileIO.deleteFile(FileIO.readyPathFor(RESULT_PATH))
 
     -- Write initial status
     Core.writeStatus("ready")
@@ -94,6 +113,11 @@ function Core.pollCommand()
         })
         return
     end
+
+    if commandTable.id and commandTable.id == lastCommandId then
+        return
+    end
+    lastCommandId = commandTable.id
 
     local result = CommandRouter.dispatch(commandTable)
 

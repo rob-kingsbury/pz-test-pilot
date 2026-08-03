@@ -20,7 +20,7 @@ class IPCError(Exception):
 
 
 class CommandTimeout(IPCError):
-    """Raised when polling for result.json exceeds timeout."""
+    """Raised when polling for result.txt exceeds timeout."""
 
 
 class HarnessDead(IPCError):
@@ -37,6 +37,17 @@ def ipc_dir(config: dict) -> Path:
 def generate_command_id() -> str:
     """Short unique ID for command correlation."""
     return f"cmd_{uuid.uuid4().hex[:8]}"
+
+
+def ready_path_for(filepath: Path) -> Path:
+    """
+    Sentinel path for a main file: result.txt -> result_ready.txt.
+
+    Must stay in lockstep with FileIO.readyPathFor on the Lua side. Both the
+    IPC files and their sentinels use .txt because B42.20's getFileWriter
+    refuses to open .json; the payloads are still JSON.
+    """
+    return filepath.parent / f"{filepath.stem}_ready.txt"
 
 
 def atomic_write_json(filepath: Path, data: dict) -> None:
@@ -57,24 +68,42 @@ def atomic_write_json(filepath: Path, data: dict) -> None:
         except OSError:
             pass
         raise
-    # Write .ready sentinel so Lua knows the file is complete
-    ready_path = filepath.parent / (filepath.name + ".ready")
-    with open(ready_path, "w", encoding="utf-8") as f:
+    # Write sentinel so Lua knows the file is complete
+    with open(ready_path_for(filepath), "w", encoding="utf-8") as f:
         f.write("1")
 
 
 def read_json_if_exists(filepath: Path) -> Optional[dict]:
-    """Read a JSON file if it exists, return None otherwise."""
+    """
+    Read a JSON file if it exists, return None otherwise.
+
+    Falls back to parsing the last non-empty line: when the harness cannot open
+    a writer in overwrite mode (see the B42.20 note in FileIO.lua) it appends
+    instead, leaving a file of concatenated JSON objects where the final one is
+    the current state.
+    """
     if not filepath.exists():
         return None
     try:
         with open(filepath, "r", encoding="utf-8") as f:
             content = f.read().strip()
-            if not content:
-                return None
-            return json.loads(content)
-    except (json.JSONDecodeError, OSError):
+    except OSError:
         return None
+    if not content:
+        return None
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(content.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 def read_and_delete_json(filepath: Path) -> dict:
@@ -83,8 +112,7 @@ def read_and_delete_json(filepath: Path) -> dict:
         content = f.read().strip()
         data = json.loads(content)
     filepath.unlink(missing_ok=True)
-    ready_path = filepath.parent / (filepath.name + ".ready")
-    ready_path.unlink(missing_ok=True)
+    ready_path_for(filepath).unlink(missing_ok=True)
     return data
 
 
@@ -92,8 +120,8 @@ def send_command(config: dict, action: str, params: dict) -> dict:
     """
     Full IPC cycle:
     1. Build command JSON with unique ID
-    2. Atomic-write to command.json
-    3. Poll for result.json (matching ID)
+    2. Atomic-write to command.txt
+    3. Poll for result.txt (matching ID)
     4. Return result dict
 
     Raises CommandTimeout or HarnessDead on failure.
@@ -102,13 +130,13 @@ def send_command(config: dict, action: str, params: dict) -> dict:
     cmd_id = generate_command_id()
     command = {"id": cmd_id, "action": action, "params": params}
 
-    command_path = ipc / "command.json"
-    result_path = ipc / "result.json"
-    status_path = ipc / "status.json"
+    command_path = ipc / "command.txt"
+    result_path = ipc / "result.txt"
+    status_path = ipc / "status.txt"
 
     # Clean stale result from prior run
     result_path.unlink(missing_ok=True)
-    result_ready = ipc / "result.json.ready"
+    result_ready = ready_path_for(result_path)
     result_ready.unlink(missing_ok=True)
 
     # Write command
@@ -149,7 +177,7 @@ def send_command(config: dict, action: str, params: dict) -> dict:
 
     # Timeout — clean up
     command_path.unlink(missing_ok=True)
-    cmd_ready = ipc / "command.json.ready"
+    cmd_ready = ready_path_for(command_path)
     cmd_ready.unlink(missing_ok=True)
     raise CommandTimeout(
         f"No result for '{action}' (id={cmd_id}) within {timeout}s"
@@ -157,7 +185,7 @@ def send_command(config: dict, action: str, params: dict) -> dict:
 
 
 def _get_heartbeat_tick(status_path: Path) -> Optional[float]:
-    """Read the tick count from status.json."""
+    """Read the tick count from status.txt."""
     data = read_json_if_exists(status_path)
     if data and "tick" in data:
         return data["tick"]
@@ -165,10 +193,12 @@ def _get_heartbeat_tick(status_path: Path) -> Optional[float]:
 
 
 def clean_ipc_dir(config: dict) -> int:
-    """Remove all .json and .ready and .tmp files from IPC directory."""
+    """Remove IPC scratch files. Keeps log.txt; clears both the current .txt
+    files and any leftovers from the pre-B42.20 .json naming."""
     ipc = ipc_dir(config)
     removed = 0
-    for pattern in ("*.json", "*.json.ready", "*.tmp"):
+    for pattern in ("command*.txt", "result*.txt", "status*.txt",
+                    "probe*.txt", "*.json", "*.json.ready", "*.tmp"):
         for f in ipc.glob(pattern):
             f.unlink(missing_ok=True)
             removed += 1
@@ -177,11 +207,11 @@ def clean_ipc_dir(config: dict) -> int:
 
 def wait_for_status(config: dict, timeout: float = 120.0) -> dict:
     """
-    Poll for status.json to appear with a valid tick count.
+    Poll for status.txt to appear with a valid tick count.
     Used by launch.py to detect when the harness is ready.
     """
     ipc = ipc_dir(config)
-    status_path = ipc / "status.json"
+    status_path = ipc / "status.txt"
     poll_interval = config.get("poll_interval_ms", 200) / 1000.0
     deadline = time.monotonic() + timeout
 
