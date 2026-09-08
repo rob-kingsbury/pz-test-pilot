@@ -9,6 +9,7 @@ local CmdInventory = require("TestPilot/CmdInventory")
 local CmdWorld = require("TestPilot/CmdWorld")
 local CmdGameState = require("TestPilot/CmdGameState")
 local CmdMod = require("TestPilot/CmdMod")
+local CmdDeadwireSmoke = require("TestPilot/CmdDeadwireSmoke")
 
 local function onGameStart()
     Log.info("Client Init: registering command handlers")
@@ -17,6 +18,7 @@ local function onGameStart()
     CommandRouter.registerHandlers(CmdWorld.getHandlers())
     CommandRouter.registerHandlers(CmdGameState.getHandlers())
     CommandRouter.registerHandlers(CmdMod.getHandlers())
+    CommandRouter.registerHandlers(CmdDeadwireSmoke.getHandlers())
 
     Core.start()
 end
