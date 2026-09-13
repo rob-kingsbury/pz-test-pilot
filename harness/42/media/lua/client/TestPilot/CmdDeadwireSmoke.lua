@@ -26,10 +26,13 @@
 -- costs no Init.lua change: this file is already required at process boot, so
 -- a new handler in it registers on the next relaunch with nothing else edited.
 --
+--   deadwire_probe_setup        step=teleport / step=build (run this first)
 --   deadwire_probe_power        step=set / step=read      (needs game time)
 --   deadwire_probe_fencedata    step=stamp / step=verify  (needs a save+reload)
 --   deadwire_probe_vault        step=watch / step=report  (needs a zombie)
 --   deadwire_probe_power_range  one shot
+--   deadwire_probe_electric     step=report / wires / fence / cross (Tier 3)
+--   deadwire_probe_audio        step=check / play (#49)
 
 local Log = require("TestPilot/Log")
 local CmdDeadwireSmoke = {}
@@ -588,7 +591,21 @@ local function findObjectBySprite(player, pattern, maxR)
     return nil, nil, nil
 end
 
+-- coordsKey is "x,y,z" as stashed by deadwire_probe_setup; nil if setup never ran.
+local function squareFromKey(coordsKey)
+    if not coordsKey then return nil end
+    local parts = {}
+    for n in string.gmatch(coordsKey, "[^,]+") do parts[#parts + 1] = tonumber(n) end
+    return getWorld():getCell():getGridSquare(parts[1], parts[2], parts[3])
+end
+
 local function findGenerator(player, maxR)
+    local stashed = squareFromKey(store().setupGenSquare)
+    if stashed then
+        local gen = stashed:getGenerator()
+        if gen then return gen, stashed end
+    end
+
     local cell = getWorld():getCell()
     local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
     for r = 0, (maxR or 12) do
@@ -717,10 +734,24 @@ handlers.deadwire_probe_fencedata = function(params)
     end
 
     if step == "stamp" then
-        local obj, sq, name = findObjectBySprite(player, "fence", 12)
+        local obj, sq, name = nil, squareFromKey(store().setupFenceSquare), nil
+        if sq then
+            local objs = sq:getSpecialObjects()
+            for i = 0, objs:size() - 1 do
+                local o = objs:get(i)
+                if instanceof(o, "IsoThumpable") then
+                    obj = o
+                    name = o:getSprite() and o:getSprite():getName()
+                    break
+                end
+            end
+        end
+        if not obj then
+            obj, sq, name = findObjectBySprite(player, "fence", 12)
+        end
         if not obj then
             emit("P2", "fence within 12 tiles", "SKIP",
-                "stand next to a fence and run this again")
+                "run deadwire_probe_setup first, or stand next to a fence and run this again")
             return results
         end
 
@@ -802,10 +833,24 @@ handlers.deadwire_probe_vault = function(params)
     end
 
     if step == "watch" then
-        local obj, sq, name = findObjectBySprite(player, "fence", 12)
-        if not obj then
+        local sq, name = squareFromKey(store().setupFenceSquare), nil
+        if sq then
+            local objs = sq:getSpecialObjects()
+            for i = 0, objs:size() - 1 do
+                local o = objs:get(i)
+                if instanceof(o, "IsoThumpable") then
+                    name = o:getSprite() and o:getSprite():getName()
+                    break
+                end
+            end
+        end
+        if not name then
+            local obj2
+            obj2, sq, name = findObjectBySprite(player, "fence", 12)
+        end
+        if not name then
             emit("P3", "fence within 12 tiles", "SKIP",
-                "stand next to a low fence and run this again")
+                "run deadwire_probe_setup first, or stand next to a low fence and run this again")
             return results
         end
 
@@ -905,9 +950,14 @@ handlers.deadwire_probe_power_range = function(params)
 
     -- Walk east until the answer flips. Straight line is enough to read the
     -- radius, and it costs one square per tile rather than a full disc.
+    -- 40 wasn't far enough on the first run (every sampled square read
+    -- powered); widened once. If squares this far from the player aren't
+    -- streamed in yet, getGridSquare returns nil and we just skip them --
+    -- worst case we learn "at least N", not a wrong number.
+    local SAMPLE_RADIUS = 100
     local lastTrue, firstFalse = nil, nil
     local outsideTrue, outsideFalse = 0, 0
-    for d = 0, 40 do
+    for d = 0, SAMPLE_RADIUS do
         local sq = cell:getGridSquare(gx + d, gy, gz)
         if sq then
             local powered = sq:haveElectricity()
@@ -927,8 +977,8 @@ handlers.deadwire_probe_power_range = function(params)
                 .. "including its own tile -- check the generator is connected"
         end
         if firstFalse == nil then
-            return false, "every square out to 40 tiles reads powered; "
-                .. "the edge is beyond the sample"
+            return false, "every square out to " .. SAMPLE_RADIUS
+                .. " tiles reads powered; the edge is beyond the sample"
         end
         return true, "powered out to " .. lastTrue .. " tiles, first unpowered at "
             .. firstFalse .. " (Generator Range mod hardcodes 20)"
@@ -952,6 +1002,539 @@ handlers.deadwire_probe_power_range = function(params)
         return true
     end)
 
+    return results
+end
+
+-----------------------------------------------------------
+-- Setup: teleport to a known outdoor spot and build a real generator and
+-- a real low fence next to it, so probes 1-4 have something to test
+-- against without Rob building a base by hand first. Run this before any
+-- of the other probes. Two steps because a fresh teleport needs a moment
+-- to stream the chunk in before it is safe to query squares there.
+--
+-- The generator uses the exact construction vanilla itself uses when a
+-- map-placed generator sprite turns into a live IsoGenerator (see
+-- server/Map/MapObjects/MOGenerator.lua). The fence goes through the real
+-- entity-construction path (ISBuildIsoEntity) with the player's build
+-- cheat flag flipped on for the one call, the same path the F2 debug
+-- entity-build panel uses -- so it is a real StickFence with real
+-- climb/hop flags, not a lookalike IsoThumpable. Its world sprite name is
+-- "crafted_04_*", not anything containing "fence" -- entity display names
+-- and world sprite names are unrelated in B42, which is why probes 2 and
+-- 3 are stash-aware rather than trusting a sprite-name search.
+--
+--   deadwire_probe_setup step=teleport
+--   deadwire_probe_setup step=build
+-----------------------------------------------------------
+
+local SETUP_X, SETUP_Y, SETUP_Z = 8504, 9414, 0
+
+handlers.deadwire_probe_setup = function(params)
+    results = { pass = 0, fail = 0, skip = 0, failures = {} }
+    local step = (params and params.step) or "teleport"
+    local player = getSpecificPlayer(0) or getPlayer()
+    if not player then
+        emit("PS", "player exists", "FAIL", "no player, is a save loaded")
+        return results
+    end
+
+    if step == "teleport" then
+        check("PSa", "teleport to the probe site", function()
+            player:teleportTo(SETUP_X, SETUP_Y, SETUP_Z)
+            return true, SETUP_X .. "," .. SETUP_Y .. "," .. SETUP_Z
+                .. " -- wait a couple seconds for the chunk to load, then run step=build"
+        end)
+        return results
+    end
+
+    -- step == "build"
+    local squares = findSquares(player, 2)
+    check("PSb", "two free tiles at the probe site", function()
+        if #squares < 2 then
+            return false, "found " .. #squares .. " near " .. math.floor(player:getX())
+                .. "," .. math.floor(player:getY())
+                .. " -- terrain here may not be open ground, move a few tiles and retry"
+        end
+        return true
+    end)
+    if #squares < 2 then return results end
+
+    local cell = getWorld():getCell()
+    local s = store()
+
+    check("PSc", "generator built and activated", function()
+        local sq = squares[1]
+        local item = instanceItem("Base.Generator")
+        if not item then return false, "instanceItem(Base.Generator) returned nil" end
+        item:setCondition(100)
+        local gen = IsoGenerator.new(item, cell, sq)
+        if not gen then return false, "IsoGenerator.new returned nil" end
+        gen:setFuel(gen:getMaxFuel())
+        gen:setActivated(true)
+        gen:transmitCompleteItemToClients()
+        s.setupGenSquare = sq:getX() .. "," .. sq:getY() .. "," .. sq:getZ()
+        return true, s.setupGenSquare .. " fuel " .. tostring(gen:getFuel())
+    end)
+
+    check("PSd", "a real low fence built nearby", function()
+        local scripts = ScriptManager.instance:getAllGameEntities()
+        local entityScript = nil
+        for i = 0, scripts:size() - 1 do
+            local scr = scripts:get(i)
+            if string.find(string.lower(scr:getScriptObjectFullType()), "stickfence", 1, true) then
+                entityScript = scr
+                break
+            end
+        end
+        if not entityScript then return false, "no StickFence entity script found in ScriptManager" end
+
+        local spriteScript = entityScript:getComponentScriptFor(ComponentType.SpriteConfig)
+        if not spriteScript then return false, "StickFence entity has no SpriteConfig component" end
+
+        local infos = SpriteConfigManager.GetObjectInfoList()
+        local info = nil
+        for i = 0, infos:size() - 1 do
+            local candidate = infos:get(i)
+            if candidate:getScript() == spriteScript then
+                info = candidate
+                break
+            end
+        end
+        if not info then return false, "no ObjectInfo matches the StickFence SpriteConfig" end
+
+        local sq = squares[2]
+        local containers = ISInventoryPaneContextMenu.getContainers(player)
+        local buildEntity = ISBuildIsoEntity:new(player, info, 1, containers)
+        buildEntity.character = player
+        buildEntity.player = player:getPlayerNum()
+
+        local wasCheat = player:isBuildCheat()
+        player:setBuildCheat(true)
+        -- nSprite=1 above selects the entity's "W" face (StickFence's west
+        -- layout, sprite crafted_04_124). The north flag passed to create()
+        -- goes straight into IsoThumpable.new() as the object's own facing
+        -- and has to agree with that face choice or the built object ends
+        -- up with its collision/hop side on the wrong edge of the tile.
+        local ok, err = pcall(function()
+            buildEntity:create(sq:getX(), sq:getY(), sq:getZ(), false, nil)
+        end)
+        player:setBuildCheat(wasCheat)
+
+        if not ok then return false, "create() threw: " .. tostring(err) end
+
+        local built = nil
+        local objs = sq:getSpecialObjects()
+        for i = 0, objs:size() - 1 do
+            local o = objs:get(i)
+            if instanceof(o, "IsoThumpable") then built = o end
+        end
+        if not built then
+            return false, "create() ran but no IsoThumpable landed on "
+                .. sq:getX() .. "," .. sq:getY()
+        end
+
+        s.setupFenceSquare = sq:getX() .. "," .. sq:getY() .. "," .. sq:getZ()
+        s.setupFenceSprite = built:getSprite() and built:getSprite():getName() or "?"
+        return true, s.setupFenceSquare .. " sprite " .. tostring(s.setupFenceSprite)
+    end)
+
+    if s.setupGenSquare then
+        emit("PSe", "generator square stashed for probes 1 and 4", "PASS", s.setupGenSquare)
+    end
+    if s.setupFenceSquare then
+        emit("PSf", "fence square stashed for probes 2 and 3", "PASS", s.setupFenceSquare)
+    end
+
+    return results
+end
+
+
+-----------------------------------------------------------
+-- Audio probe (Deadwire #49): is the sound registered at all,
+-- and which playback call actually makes a noise.
+--
+-- Deadwire's sounds were silent in game and nobody knew whether the name
+-- never registered or registered and played inaudibly. Those need different
+-- fixes and no amount of re-listening tells them apart, so this measures the
+-- registration directly (getGameSound, the same nil-check vanilla's
+-- ISReloadWeaponAction uses) before it plays anything.
+--
+-- step=check  registration only, silent, safe to run any time
+-- step=play   plays each sound three different ways, four seconds apart,
+--             so Rob can say which of the three he heard
+-----------------------------------------------------------
+
+local AUDIO_SOUNDS = {
+    { name = "Deadwire_TinCanRattle", file = "tin_can_rattle.ogg" },
+    { name = "Deadwire_WireRattle",   file = "wire_rattle.ogg" },
+    { name = "Deadwire_BellRing",     file = "bell_ring.ogg" },
+    { name = "Deadwire_ElecZap",      file = "electric_zap.ogg" },
+}
+
+handlers.deadwire_probe_audio = function(params)
+    results = { pass = 0, fail = 0, skip = 0, failures = {} }
+    local step = params and params.step or "check"
+
+    local player = getSpecificPlayer(0)
+    if not player then
+        emit("AU0", "player exists", "FAIL", "no player 0")
+        return results
+    end
+
+    local sm = getScriptManager()
+    if not sm then
+        emit("AU0", "script manager exists", "FAIL", "getScriptManager() nil")
+        return results
+    end
+
+    -- Registration. This is the measurement the whole probe exists for: a nil
+    -- here means the script block never parsed, and no volume change or
+    -- playback-call change could ever have helped.
+    local registered = {}
+    for i, s in ipairs(AUDIO_SOUNDS) do
+        check("AU1." .. i, "sound registered: " .. s.name, function()
+            local gs = sm:getGameSound(s.name)
+            if gs == nil then
+                return false, "getGameSound returned nil - the script block did not parse"
+            end
+            registered[s.name] = true
+            local detail = "registered"
+            if gs.getName then
+                local ok, n = pcall(function() return gs:getName() end)
+                if ok and n then detail = detail .. ", name=" .. tostring(n) end
+            end
+            return true, detail
+        end)
+    end
+
+    if step == "check" then
+        emit("AU2", "registration only, nothing played", "PASS",
+             "run with step=play to hear them")
+        return results
+    end
+
+    -- Playback. Three calls per sound, because the mod uses PlayWorldSound and
+    -- vanilla's own live code paths mostly use the emitter. If only one of the
+    -- three is audible, that names the fix exactly.
+    local sq = player:getCurrentSquare()
+    if not sq then
+        emit("AU3", "player square", "FAIL", "getCurrentSquare() nil")
+        return results
+    end
+
+    for i, s in ipairs(AUDIO_SOUNDS) do
+        if not registered[s.name] then
+            emit("AU4." .. i, "play " .. s.name, "SKIP", "not registered, nothing to play")
+        else
+            check("AU4." .. i .. "a", "PlayWorldSound " .. s.name, function()
+                local audio = getSoundManager():PlayWorldSound(s.name, sq, 0, 30, 1.0, false)
+                if audio == nil then
+                    return false, "PlayWorldSound returned nil"
+                end
+                return true, "returned an Audio handle"
+            end)
+
+            check("AU4." .. i .. "b", "emitter playSound " .. s.name, function()
+                local emitter = player:getEmitter()
+                if not emitter then return false, "player has no emitter" end
+                local handle = emitter:playSound(s.name)
+                if handle == nil or handle == 0 then
+                    return false, "playSound returned " .. tostring(handle)
+                end
+                return true, "handle " .. tostring(handle)
+            end)
+
+            check("AU4." .. i .. "c", "character playSound " .. s.name, function()
+                local ok, err = pcall(function() player:playSound(s.name) end)
+                if not ok then return false, "threw: " .. tostring(err) end
+                return true, "called without error"
+            end)
+        end
+    end
+
+    emit("AU5", "playback attempted for all registered sounds", "PASS",
+         "say which of a/b/c you actually heard")
+    return results
+end
+
+
+-----------------------------------------------------------
+-- Tier 3 probe (Deadwire #13, #52): is the run live, does it bite
+--
+-- Everything in Tier 3 turns on one question -- "is this run live" -- and in
+-- game that question has a generator, a fuel tank, a sandbox option and a
+-- day/night grid shutdown behind it. Session 25 got two false power readings
+-- in a row before a true one, both because simulated time was skipped rather
+-- than lived through, so this probe reports what it READ rather than what it
+-- concluded, and reports the unpowered case as loudly as the powered one.
+--
+-- Run deadwire_probe_setup first (step=teleport then step=build): it puts a
+-- real running generator and a real StickFence on the ground at a known spot.
+--
+--   step=report     read-only. power at the generator, the fence, the wires
+--   step=wires      lay a four-tile electric run east of the generator
+--   step=fence      electrify the StickFence that probe_setup built
+--   step=cross      set Rob up two tiles north of the run and say what to
+--                   expect -- it does NOT walk him across, see the step itself
+-----------------------------------------------------------
+
+handlers.deadwire_probe_electric = function(params)
+    results = { pass = 0, fail = 0, skip = 0, failures = {} }
+    local step = params and params.step or "report"
+
+    local player = getSpecificPlayer(0)
+    if not player then
+        emit("E0", "player exists", "FAIL", "no player 0")
+        return results
+    end
+    if DeadwireConfig == nil then
+        emit("E0", "Deadwire loaded", "FAIL", "DeadwireConfig is nil")
+        return results
+    end
+
+    local cell = getWorld():getCell()
+    local s = store()
+
+    local function describeSquare(label, sq)
+        if not sq then return label .. ": no square" end
+        local parts = {
+            "haveElectricity=" .. tostring(sq:haveElectricity()),
+            "hasGridPower=" .. tostring(sq:hasGridPower()),
+            "outside=" .. tostring(sq:isOutside()),
+            "generator=" .. tostring(sq:getGenerator() ~= nil),
+        }
+        return label .. " (" .. sq:getX() .. "," .. sq:getY() .. "): "
+            .. table.concat(parts, " ")
+    end
+
+    -----------------------------------------------------------
+    -- report
+    -----------------------------------------------------------
+    if step == "report" then
+        check("E1", "tier 3 is enabled in this save", function()
+            if not DeadwireConfig.isTierEnabled(3) then
+                return false, "EnableTier3 is off in the sandbox settings"
+            end
+            return true
+        end)
+
+        local genSq = squareFromKey(s.setupGenSquare)
+        emit("E2", "generator square", genSq and "PASS" or "SKIP",
+             describeSquare("generator", genSq))
+
+        local fenceSq = squareFromKey(s.setupFenceSquare)
+        emit("E3", "fence square", fenceSq and "PASS" or "SKIP",
+             describeSquare("fence", fenceSq))
+
+        -- The sandbox option that silently kills an outdoor generator run.
+        -- Session 25 lost time to a power reading that was true for a reason
+        -- nobody had looked at; this prints the reason alongside the reading.
+        emit("E4", "AllowExteriorGenerator", "PASS",
+             tostring(SandboxVars and SandboxVars.AllowExteriorGenerator))
+
+        check("E5", "player's own square", function()
+            local sq = player:getCurrentSquare()
+            return true, describeSquare("player", sq)
+        end)
+
+        -- Every electric wire the mod knows about, and whether its RUN reads
+        -- live. Reported per circuit, because that is the unit power travels
+        -- in and a per-tile answer would hide a split run.
+        check("E6", "electric wires and their circuits", function()
+            local all = DeadwireNetwork.getAllTiles()
+            local lines, count = {}, 0
+            for _, w in pairs(all) do
+                if w.wireType == "electric_tripline" then
+                    count = count + 1
+                    local live = DeadwirePower and DeadwirePower.isCircuitLive(w.x, w.y, w.z)
+                    table.insert(lines, w.x .. "," .. w.y
+                        .. " circuit=" .. tostring(w.circuitId)
+                        .. " live=" .. tostring(live))
+                end
+            end
+            if count == 0 then return false, "no electric wires placed yet, run step=wires" end
+            return true, table.concat(lines, " | ")
+        end)
+
+        check("E7", "electrified fences on the register", function()
+            if DeadwireFences == nil then
+                return false, "DeadwireFences is nil -- FenceElectrification did not load"
+            end
+            local lines, count = {}, 0
+            for id, f in pairs(DeadwireFences.all()) do
+                count = count + 1
+                local sq = cell:getGridSquare(f.x, f.y, f.z)
+                table.insert(lines, id .. " live=" ..
+                    tostring(DeadwirePower.isSquareLive(sq)))
+            end
+            if count == 0 then return false, "no fences electrified yet, run step=fence" end
+            return true, table.concat(lines, " | ")
+        end)
+
+        return results
+    end
+
+    -----------------------------------------------------------
+    -- wires
+    -----------------------------------------------------------
+    if step == "wires" then
+        local genSq = squareFromKey(s.setupGenSquare)
+        if not genSq then
+            emit("EW0", "generator square known", "FAIL",
+                 "run deadwire_probe_setup step=build first")
+            return results
+        end
+
+        -- Laid in a straight line east of the generator, all facing north, so
+        -- the run is one circuit and crossing it means walking north-south.
+        -- Deliberately NOT alternating the facing: the whole point is to be
+        -- able to cross the same edge repeatedly.
+        local placed, failed = 0, {}
+        for i = 1, 4 do
+            local x, y, z = genSq:getX() + i, genSq:getY() + 2, genSq:getZ()
+            local sq = cell:getGridSquare(x, y, z)
+            if not sq then
+                table.insert(failed, x .. "," .. y .. " no square")
+            else
+                local existing = DeadwireNetwork.getTile(x, y, z)
+                if existing then
+                    DeadwireWireManager.destroyWire(x, y, z)
+                end
+                local networkId = DeadwireNetwork.generateNetworkId()
+                local obj = DeadwireWireManager.createWire(
+                    sq, "electric_tripline", player:getUsername() or "SP",
+                    networkId, true)
+                if obj then
+                    placed = placed + 1
+                else
+                    table.insert(failed, x .. "," .. y .. " createWire returned nil")
+                end
+            end
+        end
+
+        s.probeWireRow = genSq:getX() .. "," .. (genSq:getY() + 2) .. "," .. genSq:getZ()
+
+        if placed == 4 then
+            emit("EW1", "four electric wires placed", "PASS",
+                 "row at y=" .. (genSq:getY() + 2))
+        else
+            emit("EW1", "four electric wires placed", "FAIL",
+                 placed .. "/4 placed: " .. table.concat(failed, ", "))
+        end
+
+        check("EW2", "they form ONE circuit", function()
+            local first = DeadwireNetwork.getTile(genSq:getX() + 1, genSq:getY() + 2, genSq:getZ())
+            local last  = DeadwireNetwork.getTile(genSq:getX() + 4, genSq:getY() + 2, genSq:getZ())
+            if not first or not last then return false, "wires missing" end
+            if first.circuitId ~= last.circuitId then
+                return false, "circuit " .. tostring(first.circuitId)
+                    .. " vs " .. tostring(last.circuitId)
+            end
+            return true, "circuit " .. tostring(first.circuitId)
+        end)
+
+        check("EW3", "the run reads live", function()
+            local live = DeadwirePower.isCircuitLive(
+                genSq:getX() + 4, genSq:getY() + 2, genSq:getZ())
+            if not live then
+                -- Not a failure of the probe. The generator may be out of fuel,
+                -- off, or too far; report it rather than concluding anything.
+                return false, "far end reads DEAD -- check E2 in step=report for why"
+            end
+            return true, "far end is live, so power reached along the run"
+        end)
+
+        return results
+    end
+
+    -----------------------------------------------------------
+    -- fence
+    -----------------------------------------------------------
+    if step == "fence" then
+        if DeadwireFences == nil then
+            emit("EF0", "fence module loaded", "FAIL", "DeadwireFences is nil")
+            return results
+        end
+
+        local fenceSq = squareFromKey(s.setupFenceSquare)
+        if not fenceSq then
+            emit("EF0", "fence square known", "FAIL",
+                 "run deadwire_probe_setup step=build first")
+            return results
+        end
+
+        check("EF1", "the square really holds a fence", function()
+            local fence = DeadwireFences.findFence(fenceSq)
+            if not fence then return false, "no non-Deadwire IsoThumpable here" end
+            local spr = fence:getSprite()
+            return true, "sprite " .. tostring(spr and spr:getName())
+        end)
+
+        check("EF2", "electrify it", function()
+            if DeadwireFences.isElectrified(fenceSq:getX(), fenceSq:getY(), fenceSq:getZ()) then
+                return true, "already electrified"
+            end
+            local ok, why = DeadwireFences.electrify(fenceSq, player:getUsername() or "SP")
+            if not ok then return false, tostring(why) end
+            return true, "on the register"
+        end)
+
+        check("EF3", "and it reads powered", function()
+            local live = DeadwirePower.isSquareLive(fenceSq)
+            if not live then
+                return false, "fence square reads DEAD -- " .. describeSquare("fence", fenceSq)
+            end
+            return true, "live"
+        end)
+
+        check("EF4", "a pulse runs without throwing", function()
+            local hits = DeadwireFences.pulseAll()
+            return true, hits .. " bodies shocked this pulse (0 is normal with nothing standing on it)"
+        end)
+
+        return results
+    end
+
+    -----------------------------------------------------------
+    -- cross
+    --
+    -- This step does NOT walk the player into the wire and read the result.
+    -- Detection runs on OnPlayerUpdate, which fires on the game's tick, so
+    -- anything this handler read straight after a teleport would be read
+    -- before detection had run and would report "nothing happened" every
+    -- time -- a checker that agrees with whatever it is asked, which is
+    -- exactly the shape key rule 9 is about.
+    --
+    -- So it sets the shot up and gets out of the way: it puts the player two
+    -- tiles north of the middle of the run, facing it, and prints what to do
+    -- and what to watch for. Rob walks the last two tiles.
+    -----------------------------------------------------------
+    if step == "cross" then
+        local row = squareFromKey(s.probeWireRow)
+        if not row then
+            emit("EC0", "wire row known", "FAIL", "run step=wires first")
+            return results
+        end
+
+        local x, y, z = row:getX() + 2, row:getY(), row:getZ()
+        player:teleportTo(x, y - 2, z)
+        emit("EC1", "player placed two tiles north of the run", "PASS",
+             "standing at " .. x .. "," .. (y - 2) .. ", wire row at y=" .. y)
+
+        local live = DeadwirePower.isCircuitLive(x, y, z)
+        emit("EC2", "the run you are about to cross", "PASS",
+             live and "reads LIVE -- expect damage, a throw backwards and panic"
+                  or "reads DEAD -- expect a rattle and NO damage")
+
+        emit("EC3", "now walk SOUTH two tiles, across the wire", "PASS",
+             "then walk EAST along the row without crossing it -- that second "
+             .. "walk must do nothing at all, which is the #55 check")
+
+        return results
+    end
+
+    emit("E?", "unknown step", "FAIL",
+         "step must be report, wires, fence or cross -- got " .. tostring(step))
     return results
 end
 
