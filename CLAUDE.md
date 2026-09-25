@@ -24,9 +24,11 @@ IPC directory: `C:/Users/roban/Zomboid/Lua/TestPilot/`
   `result_ready.txt`). Not `<name>.ready` — that would be judged on the `.ready` extension and rejected.
   `_ipc.ready_path_for` and `FileIO.readyPathFor` must stay in lockstep
 - Python handles real file deletion via `os.remove()`
-- **`loadstring()` does NOT work on this build.** `Registry.hasLoadstring()` is false and `run_lua`
-  throws "loadstring unavailable" every time. This line used to read "works — confirmed", which cost a
-  live session in Deadwire #25 before anyone checked it. `call_function` is no substitute: it cannot
+- **`loadstring()` depends on the build.** Removed in 42.20.4 stable (security hotfix), back in 42.21
+  unstable: Unbreaker's `smoke_probe.py` ran inline through `run_lua` on 42.21.0 on 2026-09-25. Where it
+  is gone, `Registry.hasLoadstring()` is false and `run_lua` throws "loadstring unavailable". Check the
+  build (`version=` in `console.txt`) before assuming either way; an earlier "works — confirmed" here
+  cost a live session in Deadwire #25. Without it, `call_function` is no substitute: it cannot
   pass live objects (player, grid squares) across the JSON boundary, and `cmd.py` cannot send a real
   JSON array through `args=` either — it sends the literal string and the Lua side throws a
   ClassCastException. Call `_ipc.send_command` from a short Python script when `args` must be a list.
